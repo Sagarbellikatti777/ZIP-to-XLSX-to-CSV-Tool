@@ -4,10 +4,11 @@ import * as XLSX from "xlsx";
 import streamSaver from "streamsaver";
 
 /**
- * App: Two-stage tool
- * - Stage 1: Extract many ZIPs -> one ZIP containing all XLSX files
- * - Stage 2: Upload that ZIP -> merge all XLSX into single CSV (streaming, chunked)
+ * ZIP -> XLSX (extract)  AND  ZIP(of XLSX) -> merged CSV (streamed)
+ *
+ * Single-file React component. Drop-in replacement for the original file you provided.
  */
+
 export default function App() {
   // UI / progress state
   const [mode, setMode] = useState("extract"); // "extract" | "merge"
@@ -22,9 +23,15 @@ export default function App() {
   const writerRef = useRef(null);
   const useStreamSaverRef = useRef(true); // try streamSaver, fallback otherwise
 
+  // Global header reference used to align columns across files
+  const globalHeaderRef = useRef([]);
+
+  // Fallback collector (if streamsaver not available): collect in chunks array
+  const fallbackChunks = useRef([]);
+
   // ---------- UTILITIES ----------
   const sanitizeName = (name) =>
-    name.replace(/[^a-z0-9.-]/gi, "").slice(0, 200);
+    name.replace(/[^a-z0-9._-]/gi, "_").slice(0, 200);
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -50,10 +57,15 @@ export default function App() {
         const names = Object.keys(zip.files);
 
         for (const entryName of names) {
-          if (entryName.toLowerCase().endsWith(".xlsx") || entryName.toLowerCase().endsWith(".xls")) {
+          if (
+            entryName.toLowerCase().endsWith(".xlsx") ||
+            entryName.toLowerCase().endsWith(".xls")
+          ) {
             setStatus(`Extracting ${entryName} from ${f.name}`);
             const data = await zip.file(entryName).async("arraybuffer");
-            const safeName = `${sanitizeName(f.name.replace(/\.zip$/i, ""))}__${sanitizeName(entryName)}`;
+            const safeName = `${sanitizeName(
+              f.name.replace(/\.zip$/i, "")
+            )}__${sanitizeName(entryName)}`;
             outZip.file(safeName, data);
             addedCount++;
             setXslxCount(addedCount);
@@ -84,7 +96,13 @@ export default function App() {
   // ---------- STAGE 2: Merge XLSX files (in a single zip) -> CSV ----------
   // Start csv streaming writer
   const startCsvWriter = (filename = "merged_data.csv") => {
+    // reset fallback storage & writer
+    fallbackChunks.current.length = 0;
+    writerRef.current = null;
+    useStreamSaverRef.current = true;
+
     try {
+      // streamSaver returns a WritableStream (in modern browsers)
       const fileStream = streamSaver.createWriteStream(filename);
       const writer = fileStream.getWriter();
       writerRef.current = writer;
@@ -99,84 +117,129 @@ export default function App() {
     }
   };
 
-  // Fallback collector (if streamsaver not available): collect in chunks array
-  const fallbackChunks = [];
-
   const writeCsvChunk = async (text) => {
     if (useStreamSaverRef.current && writerRef.current) {
       const encoder = new TextEncoder();
+      // write accepts Uint8Array
       await writerRef.current.write(encoder.encode(text));
     } else {
       // fallback: store small chunks to array (warning: large memory usage)
-      fallbackChunks.push(text);
-      // yield
+      fallbackChunks.current.push(text);
+      // yield so we don't block the UI thread too hard
       await sleep(1);
     }
   };
 
-  const closeCsvWriter = async () => {
+  const closeCsvWriter = async (filename = "merged_data.csv") => {
     if (useStreamSaverRef.current && writerRef.current) {
-      await writerRef.current.close();
+      try {
+        await writerRef.current.close();
+      } catch (err) {
+        console.warn("Error closing writer:", err);
+      }
       writerRef.current = null;
     } else {
       // fallback: create blob and trigger download
-      const blob = new Blob(fallbackChunks, { type: "text/csv;charset=utf-8;" });
+      const blob = new Blob(fallbackChunks.current, {
+        type: "text/csv;charset=utf-8;",
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "merged_data.csv";
+      a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
       // clear fallback storage
-      fallbackChunks.length = 0;
+      fallbackChunks.current.length = 0;
     }
   };
 
-  // Read a sheet in safe chunks and push CSV rows to writer
-  const processSheetChunked = async (sheet, fileLabel, isFirstFile) => {
+  // Normalize a header cell: trim, toLowerCase, replace spaces to underscores
+  const normalizeHeaderCell = (v) =>
+    String(v || "").trim().toLowerCase().replace(/\s+/g, "_");
+
+  // Read a sheet in safe chunks and push CSV rows to writer with consistent columns
+  const processSheetChunked = async (sheet, fileLabel, isFirstFile, globalHeaderRefLocal) => {
+    // If sheet is empty, nothing to do
     if (!sheet || !sheet["!ref"]) return { rows: 0, headerWritten: false };
 
-    const range = XLSX.utils.decode_range(sheet["!ref"]);
-    const chunkSize = 5000; // tuneable
+    // Convert sheet to array-of-arrays with default value for empty cells
+    // header:1 => returns rows as arrays; defval: "" ensures empty cells not undefined
+    const sheetData = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+
+    if (!sheetData || sheetData.length === 0) return { rows: 0, headerWritten: false };
+
+    // First row is considered header row for alignment purposes
+    const rawHeaderRow = sheetData[0].map((h) => (h === undefined ? "" : h));
+    const sheetHeader = rawHeaderRow.map((h) => normalizeHeaderCell(h));
+
+    // If this is the very first file/sheet processed and we don't yet have a global header,
+    // set it now and write it out as the CSV header.
+    if (isFirstFile && globalHeaderRefLocal.current.length === 0) {
+      // Use the sheetHeader as the global header
+      globalHeaderRefLocal.current = sheetHeader.slice();
+      // Write header row (original header labels but normalized for safety)
+      // Use normalized header as CSV header because we aligned to normalized keys
+      await writeCsvChunk(globalHeaderRefLocal.current.join(",") + "\n");
+    }
+
+    // If global header is still empty (somehow the first sheet had no header), create one
+    if (globalHeaderRefLocal.current.length === 0) {
+      // fallback: use sheetHeader even if not firstFile
+      globalHeaderRefLocal.current = sheetHeader.slice();
+      await writeCsvChunk(globalHeaderRefLocal.current.join(",") + "\n");
+    }
+
+    // Create a map from normalized header name -> column index for this sheet
+    const colIndexMap = {};
+    sheetHeader.forEach((h, i) => {
+      // only map non-empty header names
+      if (h !== "") colIndexMap[h] = i;
+    });
+
+    // For each data row (skip header row index 0), process in chunks for memory & responsiveness
+    const chunkSize = 2000; // rows per chunk; reduce if you have memory issues
     let totalRows = 0;
-    let headerWritten = false;
 
-    for (let R = range.s.r; R <= range.e.r; R += chunkSize) {
-      const subRange = {
-        s: { c: range.s.c, r: R },
-        e: { c: range.e.c, r: Math.min(R + chunkSize - 1, range.e.r) },
-      };
+    for (let r = 1; r < sheetData.length; r += chunkSize) {
+      const subChunk = sheetData.slice(r, r + chunkSize);
 
-      const partCsv = XLSX.utils.sheet_to_csv(sheet, { header: 1, range: subRange });
-      // split into lines and remove empty trailing lines
-      const lines = partCsv.split("\n").filter((ln) => ln.trim() !== "");
-      if (!lines.length) {
-        // nothing in this chunk
-        continue;
-      }
+      const csvLines = subChunk.map((rowArr) => {
+        // Align the row to the global header order
+        const alignedRow = globalHeaderRefLocal.current.map((colName) => {
+          // determine column index in this sheet corresponding to desired colName
+          const idx = colIndexMap[colName];
+          let cell = idx !== undefined ? rowArr[idx] : "";
+          // Normalize cell to string (XLSX may produce numbers or dates)
+          if (cell === null || cell === undefined) cell = "";
+          // Convert objects/dates to string
+          if (typeof cell === "object") {
+            // For safety: convert to string
+            try {
+              cell = String(cell);
+            } catch {
+              cell = "";
+            }
+          }
+          // Escape quotes by doubling them
+          if (typeof cell === "string") {
+            const containsQuote = cell.includes('"');
+            const containsCommaNL = cell.includes(",") || cell.includes("\n") || cell.includes("\r");
+            if (containsQuote) cell = cell.replace(/"/g, '""');
+            if (containsCommaNL || containsQuote) cell = `"${cell}"`;
+          }
+          return cell;
+        });
 
-      // If not first file & this chunk contains header (first line) we should skip header
-      // But simplest approach: if header was already written, skip first line of the very first chunk only
-      const writeLines = [...lines];
-      if (headerWritten) {
-        // header already written previously in this sheet
-      } else {
-        if (isFirstFile) {
-          // first file => we want the header from the very first sheet/chunk.
-          headerWritten = true;
-        } else {
-          // not first file: skip the first line of this sheet's first chunk
-          writeLines.shift();
-        }
-      }
+        return alignedRow.join(",");
+      });
 
-      const chunkText = writeLines.map((ln) => ln + "\n").join("");
-      await writeCsvChunk(chunkText);
+      await writeCsvChunk(csvLines.join("\n") + "\n");
 
-      totalRows += writeLines.length;
-      setRowsProcessed((r) => r + writeLines.length);
-      setStatus(`Writing ${fileLabel} — total rows written: ${rowsProcessed + totalRows}`);
-      // tiny pause to keep UI responsive
+      totalRows += subChunk.length;
+      setRowsProcessed((prev) => prev + subChunk.length);
+      setStatus(`Merging ${fileLabel} — rows written: ${rowsProcessed + totalRows}`);
+      // tiny pause for UI responsiveness
       await sleep(10);
     }
 
@@ -192,6 +255,10 @@ export default function App() {
     setRowsProcessed(0);
     setCurrentFile("");
     setCurrentSheet("");
+    setXslxCount(0);
+
+    // reset global header before starting
+    globalHeaderRef.current = [];
 
     // try to start streamsaver writer
     startCsvWriter("merged_data.csv");
@@ -206,16 +273,24 @@ export default function App() {
 
       let isFirstFile = true;
 
-      // iterate sequentially
+      // iterate sequentially (preserves order)
       for (let i = 0; i < entries.length; i++) {
-        if (!entries[i]) continue;
         const name = entries[i];
+        if (!name) continue;
+
         setCurrentFile(name);
         setStatus(`Processing ${i + 1}/${entries.length} : ${name}`);
-        // load file data
-        const data = await zip.file(name).async("arraybuffer");
 
-        // read workbook synchronously (SheetJS loads into memory but we process one at a time)
+        // load file data (arraybuffer)
+        let data;
+        try {
+          data = await zip.file(name).async("arraybuffer");
+        } catch (err) {
+          console.error("Failed to read entry", name, err);
+          continue;
+        }
+
+        // read workbook synchronously (SheetJS loads into memory but we process one workbook at a time)
         const workbook = XLSX.read(data, { type: "array" });
 
         for (let s = 0; s < workbook.SheetNames.length; s++) {
@@ -225,20 +300,23 @@ export default function App() {
           const sheet = workbook.Sheets[sheetName];
 
           // Process chunked and stream out CSV rows for this sheet
-                    await processSheetChunked(sheet, name, isFirstFile);
+          await processSheetChunked(sheet, name + ":" + sheetName, isFirstFile, globalHeaderRef);
 
-          // Mark that the first file has been processed, so subsequent files will skip their headers
+          // Mark that the first file has been processed, so subsequent files will skip header write
           isFirstFile = false;
         }
+
+        // small pause between files
+        await sleep(20);
       }
 
-      // Close CSV stream when finished
-      await closeCsvWriter();
+      // Close CSV stream when finished (will trigger download or finalize the file)
+      await closeCsvWriter("merged_data.csv");
 
       setStatus("Merge completed!");
       setCurrentFile("");
       setCurrentSheet("");
-      setRowsProcessed(0);
+      // keep rowsProcessed count visible for a short while (optional)
     } catch (error) {
       console.error("Error merging zip", error);
       setStatus("Error processing the ZIP file");
@@ -247,9 +325,10 @@ export default function App() {
 
   // Render the UI
   return (
-    <div style={{ padding: "20px", fontFamily: "Arial, sans-serif" }}>
-      <h1>ZIP to XLSX to CSV Tool</h1>
-      <div>
+    <div style={{ padding: "20px", fontFamily: "Arial, sans-serif", maxWidth: 900 }}>
+      <h1>ZIP → XLSX → CSV (streaming)</h1>
+
+      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
         <button onClick={() => setMode("extract")} disabled={mode === "extract"}>
           Stage 1: Extract .xlsx from multiple ZIPs
         </button>
@@ -263,29 +342,25 @@ export default function App() {
       {mode === "extract" && (
         <div>
           <h2>Extract XLSX from ZIPs</h2>
-          <input
-            type="file"
-            accept=".zip"
-            multiple
-            onChange={handleExtractZips}
-          />
+          <input type="file" accept=".zip" multiple onChange={handleExtractZips} />
           <p>Status: {status}</p>
           {currentFile && <p>Processing: {currentFile}</p>}
+          <p>ZIPs: {zipCount} — XLSX found so far: {xslxCount}</p>
         </div>
       )}
 
       {mode === "merge" && (
         <div>
           <h2>Merge XLSX from ZIP</h2>
-          <input
-            type="file"
-            accept=".zip"
-            onChange={handleMergeZip}
-          />
+          <input type="file" accept=".zip" onChange={handleMergeZip} />
           <p>Status: {status}</p>
           {currentFile && <p>Current File: {currentFile}</p>}
           {currentSheet && <p>Current Sheet: {currentSheet}</p>}
           <p>Total Rows Processed: {rowsProcessed}</p>
+          <p>Excel files to merge: {xslxCount}</p>
+          <p style={{ color: "#666", fontSize: 13 }}>
+            Notes: The first sheet's header (normalized) becomes the global CSV header. Subsequent sheets' rows are aligned to that header. If a sheet lacks some columns, blank cells will be inserted.
+          </p>
         </div>
       )}
     </div>
